@@ -10,7 +10,7 @@ internal sealed class OutboxAdmin<TContext>(TContext context, OutboxSqlProvider<
 {
     private const int MaxLimit = 1_000;
 
-    public async Task<IReadOnlyList<OutboxMessageInfo>> ListAsync(OutboxQuery query, CancellationToken cancellationToken)
+    public async Task<OutboxPage> ListAsync(OutboxQuery query, int page, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(query);
 
@@ -28,30 +28,33 @@ internal sealed class OutboxAdmin<TContext>(TContext context, OutboxSqlProvider<
                 nameof(query), query.Limit, $"The limit must be from 1 to {MaxLimit}.");
         }
 
-        if (query.After is { FinishedAt: null })
+        if (page < 1)
         {
-            throw new ArgumentException("The entry to continue after has no finish time.", nameof(query));
+            throw new ArgumentOutOfRangeException(nameof(page), page, "The page number must be 1 or more.");
         }
 
-        List<NpgsqlParameter> parameters = [new("limit", NpgsqlDbType.Integer) { Value = query.Limit }];
-        if (query.Kind is not null)
-        {
-            parameters.Add(new NpgsqlParameter("kind", NpgsqlDbType.Text) { Value = query.Kind });
-        }
+        var statements = sql.Get(context);
+        var (byKind, byRecord) = (query.Kind is not null, query.RecordRef is not null);
 
-        if (query.After is { } after)
-        {
-            parameters.Add(new NpgsqlParameter("after_finished_at", NpgsqlDbType.TimestampTz) { Value = after.FinishedAt!.Value });
-            parameters.Add(new NpgsqlParameter("after_id", NpgsqlDbType.Uuid) { Value = after.Id });
-        }
-
+        // The offset is worked out in 64 bits: an int page times a limit of at most 1,000 cannot overflow it, and a
+        // page past the end returns no entries with the true totals.
+        var offset = (page - 1L) * query.Limit;
         var rows = await context.Database
             .SqlQueryRaw<OutboxListRow>(
-                sql.Get(context).List(status, byKind: query.Kind is not null, afterEntry: query.After is not null),
-                [.. parameters])
+                statements.List(status, byKind, byRecord),
+                [
+                    new NpgsqlParameter("limit", NpgsqlDbType.Integer) { Value = query.Limit },
+                    new NpgsqlParameter("offset", NpgsqlDbType.Bigint) { Value = offset },
+                    .. Filters(query),
+                ])
             .ToListAsync(cancellationToken);
 
-        return [.. rows.Select(ToInfo)];
+        // An aggregate without GROUP BY returns one row, also when nothing matches.
+        var totals = (await context.Database
+            .SqlQueryRaw<OutboxListTotals>(statements.Totals(status, byKind, byRecord), [.. Filters(query)])
+            .ToListAsync(cancellationToken)).Single();
+
+        return new OutboxPage([.. rows.Select(ToInfo)], page, query.Limit, totals.TotalCount, totals.OldestCreatedAt);
     }
 
     public async Task<OutboxMessageInfo?> FindAsync(Guid id, CancellationToken cancellationToken)
@@ -92,6 +95,20 @@ internal sealed class OutboxAdmin<TContext>(TContext context, OutboxSqlProvider<
             entry.GetProperty("attempt").GetInt32(),
             entry.GetProperty("at").GetDateTimeOffset(),
             entry.GetProperty("error").GetString()!))];
+    }
+
+    /// <summary>The parameters of the list's optional filters, for the page and its totals alike.</summary>
+    private static IEnumerable<NpgsqlParameter> Filters(OutboxQuery query)
+    {
+        if (query.Kind is not null)
+        {
+            yield return new NpgsqlParameter("kind", NpgsqlDbType.Text) { Value = query.Kind };
+        }
+
+        if (query.RecordRef is not null)
+        {
+            yield return new NpgsqlParameter("record_ref", NpgsqlDbType.Text) { Value = query.RecordRef };
+        }
     }
 
     private static NpgsqlParameter Id(Guid id) => new("id", NpgsqlDbType.Uuid) { Value = id };

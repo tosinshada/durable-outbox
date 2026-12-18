@@ -36,9 +36,11 @@ public sealed class NamingConventionTests(PostgresFixture postgres) : OutboxTest
         Assert.Equal([1.0], metrics.Values("durable_outbox.messages.pending", ("kind", Kind)));
         Assert.Equal([1.0], metrics.Values("durable_outbox.messages.parked", ("kind", Kind)));
 
-        // The operator list (9.10).
-        var listed = Assert.Single(await scope.ServiceProvider.GetRequiredService<IOutboxAdmin>()
-            .ListAsync(new OutboxQuery(OutboxMessageStatus.Parked), Ct));
+        // The operator list and its totals (9.10).
+        var page = await scope.ServiceProvider.GetRequiredService<IOutboxAdmin>()
+            .ListAsync(new OutboxQuery(OutboxMessageStatus.Parked), 1, Ct);
+        var listed = Assert.Single(page.Items);
         Assert.Equal(("parked", "down"), (listed.RecordRef, listed.LastError));
+        Assert.Equal((1L, (DateTimeOffset?)listed.CreatedAt), (page.TotalCount, page.OldestCreatedAt));
     }
 }

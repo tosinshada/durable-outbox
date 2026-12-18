@@ -260,13 +260,28 @@ A process claims only the kinds it has a handler for. Messages of any other kind
 
 ```csharp
 var parked = await admin.ListAsync(
-    new OutboxQuery(OutboxMessageStatus.Parked) { Kind = "receipt.send" }, cancellationToken);
+    new OutboxQuery(OutboxMessageStatus.Parked) { Kind = "receipt.send", Limit = 50 }, page: 1, cancellationToken);
+// parked.Items: up to 50 entries. parked.TotalCount and parked.OldestCreatedAt: of every parked receipt.send message.
 
-await admin.RetryAsync(parked[0].Id, cancellationToken);    // due at once, attempts reset, errors kept
-await admin.CancelAsync(parked[1].Id, cancellationToken);   // never attempted again
+await admin.RetryAsync(parked.Items[0].Id, cancellationToken);    // due at once, attempts reset, errors kept
+await admin.CancelAsync(parked.Items[1].Id, cancellationToken);   // never attempted again
 ```
 
-`ListAsync` returns parked or rejected messages, most recently finished first, with up to the last 20 errors each. Pass the last entry of a page as `After` to get the next page.
+`ListAsync` returns one page of parked or rejected messages by its number, from 1, most recently finished first, with up to the last 20 errors each. `Limit` is the page size, from 1 to 1,000. With the page come two figures for every message the query matches, not only those on the page: `TotalCount`, and `OldestCreatedAt`, the earliest creation time, or `null` when none matches. A page past the end is empty, with the true figures. Set `RecordRef` to list only one record's messages:
+
+```csharp
+// The figures alone: how many messages are parked, and since when.
+var summary = await admin.ListAsync(new OutboxQuery(OutboxMessageStatus.Parked) { Limit = 1 }, page: 1, cancellationToken);
+
+// One order's undelivered receipt, if any.
+var query = new OutboxQuery(OutboxMessageStatus.Parked) { Kind = "receipt.send", RecordRef = orderId.ToString(), Limit = 1 };
+var receipt = (await admin.ListAsync(query, page: 1, cancellationToken)).Items.FirstOrDefault()
+    ?? (await admin.ListAsync(query with { Status = OutboxMessageStatus.Rejected }, page: 1, cancellationToken)).Items.FirstOrDefault();
+```
+
+Pages are separate reads, and so are a page and its figures. A message parked, retried or cancelled while someone moves between pages can shift an entry onto the next page or off it.
+
+**Moving from 1.x.** Version 2.0.0 removes paging by cursor: `ListAsync` takes a page number and returns an `OutboxPage`, and `OutboxQuery.After` is gone. Page by number instead. If you read the whole list to find one record's message or to count what is parked, use `RecordRef` or the page's figures instead. The table is unchanged, so there is no migration.
 
 `RetryAsync` and `CancelAsync` return `false` both when there is no such message and when the message is in a status they do not apply to. `FindAsync` (since 1.3.0) reads one message by its ID, in any status, with the same fields and errors as a list entry, or returns `null` when no message has that ID. Use it to tell the two cases apart, for example to answer `404` or `409` from your own admin API:
 

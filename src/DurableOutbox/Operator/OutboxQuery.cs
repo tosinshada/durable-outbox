@@ -1,18 +1,15 @@
 namespace DurableOutbox;
 
-/// <summary>Which messages <see cref="IOutboxAdmin.ListAsync"/> and <see cref="IOutboxAdmin.ListPageAsync"/> return.</summary>
+/// <summary>Which messages <see cref="IOutboxAdmin.ListAsync"/> lists and counts.</summary>
 /// <param name="Status"><see cref="OutboxMessageStatus.Parked"/> or <see cref="OutboxMessageStatus.Rejected"/>.</param>
 public sealed record OutboxQuery(OutboxMessageStatus Status)
 {
     /// <summary>Only messages of this kind. Null lists every kind.</summary>
     public string? Kind { get; init; }
 
-    /// <summary>The most entries to return, from 1 to 1,000: the page size. Default 50.</summary>
-    public int Limit { get; init; } = 50;
+    /// <summary>Only messages whose record reference equals this. Null lists every record.</summary>
+    public string? RecordRef { get; init; }
 
-    /// <summary>
-    /// The last entry of the previous page. The list continues after it. Null starts at the newest. Not used with
-    /// <see cref="IOutboxAdmin.ListPageAsync"/>, which refuses it.
-    /// </summary>
-    public OutboxMessageInfo? After { get; init; }
+    /// <summary>The page size: the most entries a page holds, from 1 to 1,000. Default 50.</summary>
+    public int Limit { get; init; } = 50;
 }

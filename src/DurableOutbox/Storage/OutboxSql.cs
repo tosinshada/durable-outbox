@@ -214,39 +214,27 @@ internal sealed class OutboxSql
     public string Cancel { get; }
 
     /// <summary>
-    /// The operator list for one status, newest finished first. <paramref name="status"/> is written into
-    /// the text, never passed as a parameter, so the planner can match the operator index's filter; callers
-    /// pass only <see cref="OutboxStatus.Parked"/> or <see cref="OutboxStatus.Rejected"/>.
+    /// One page of the operator list for one status, newest finished first, skipping <c>@offset</c> entries. The
+    /// order ends in the ID, so entries finished in the same instant keep their places on every read.
+    /// <paramref name="status"/> is written into the text, never passed as a parameter, so the planner can match the
+    /// operator index's filter; callers pass only <see cref="OutboxStatus.Parked"/> or <see cref="OutboxStatus.Rejected"/>.
     /// </summary>
-    public string List(string status, bool byKind, bool afterEntry) => $"""
+    public string List(string status, bool byKind, bool byRecord) => $"""
         SELECT {InfoColumns}
           FROM {Table}
-         WHERE status = '{status}'
-               {(byKind ? "AND kind = @kind" : "")}
-               {(afterEntry ? "AND (finished_at, id) < (@after_finished_at, @after_id)" : "")}
-         ORDER BY finished_at DESC, id DESC
-         LIMIT @limit
-        """;
-
-    /// <summary>
-    /// One page of the operator list by number: the same filters and order as <see cref="List"/>, skipping
-    /// <c>@offset</c> entries. The order ends in the ID, so entries finished in the same instant keep their places.
-    /// </summary>
-    public string Page(string status, bool byKind) => $"""
-        SELECT {InfoColumns}
-          FROM {Table}
-         WHERE status = '{status}'
-               {(byKind ? "AND kind = @kind" : "")}
+         {ListFilter(status, byKind, byRecord)}
          ORDER BY finished_at DESC, id DESC
          LIMIT @limit OFFSET @offset
         """;
 
-    /// <summary>The number of entries the operator list holds under the same filters as <see cref="Page"/>.</summary>
-    public string Count(string status, bool byKind) => $"""
-        SELECT count(*) AS "Value"
+    /// <summary>
+    /// The count and the oldest creation time of every entry the operator list holds under the same filters as
+    /// <see cref="List"/>, named as <see cref="OutboxListTotals"/> reads them. One row, also when nothing matches.
+    /// </summary>
+    public string Totals(string status, bool byKind, bool byRecord) => $"""
+        SELECT count(*) AS "TotalCount", min(created_at) AS "OldestCreatedAt"
           FROM {Table}
-         WHERE status = '{status}'
-               {(byKind ? "AND kind = @kind" : "")}
+         {ListFilter(status, byKind, byRecord)}
         """;
 
     /// <summary>The operator read of one message by primary key, in any status, with the list's columns.</summary>
@@ -260,6 +248,13 @@ internal sealed class OutboxSql
         id AS "Id", kind AS "Kind", record_ref AS "RecordRef", unique_key AS "UniqueKey",
                priority AS "Priority", status AS "Status", attempts AS "Attempts", created_at AS "CreatedAt",
                deadline_at AS "Deadline", finished_at AS "FinishedAt", last_error AS "LastError", errors AS "Errors"
+        """;
+
+    /// <summary>The operator list's filter, shared by the page and its totals so both describe the same entries.</summary>
+    private static string ListFilter(string status, bool byKind, bool byRecord) => $"""
+        WHERE status = '{status}'
+                   {(byKind ? "AND kind = @kind" : "")}
+                   {(byRecord ? "AND record_ref = @record_ref" : "")}
         """;
 
     private static string End(string table, string status) => $"""

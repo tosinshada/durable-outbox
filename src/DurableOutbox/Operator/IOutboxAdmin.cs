@@ -7,31 +7,27 @@ namespace DurableOutbox;
 public interface IOutboxAdmin
 {
     /// <summary>
-    /// Lists <see cref="OutboxMessageStatus.Parked"/> or <see cref="OutboxMessageStatus.Rejected"/> messages,
-    /// newest finished first. Pass the last entry of a page as <see cref="OutboxQuery.After"/> to get the next.
-    /// </summary>
-    /// <exception cref="ArgumentException">
-    /// The status is neither <c>Parked</c> nor <c>Rejected</c>, the limit is outside 1 to 1,000, or
-    /// <see cref="OutboxQuery.After"/> has no finish time.
-    /// </exception>
-    Task<IReadOnlyList<OutboxMessageInfo>> ListAsync(OutboxQuery query, CancellationToken cancellationToken);
-
-    /// <summary>
     /// Returns one page of <see cref="OutboxMessageStatus.Parked"/> or <see cref="OutboxMessageStatus.Rejected"/>
-    /// messages by its number, in the order of <see cref="ListAsync"/> (newest finished first, then by ID), with the
-    /// number of messages the query's status and kind match. <see cref="OutboxQuery.Limit"/> is the page size. A page
-    /// past the end has no entries and the true count.
+    /// messages by its number, from 1, newest finished first and then by ID, optionally of one kind and of one record.
+    /// <see cref="OutboxQuery.Limit"/> is the page size. The page also carries the count and the oldest creation time
+    /// of every message the query matches, not only those on it. A page past the end has no entries and the true
+    /// figures.
     /// </summary>
     /// <remarks>
-    /// The page and the count are two plain reads. Outside a transaction they can see different moments, and a
-    /// message that finishes or is retried between two pages moves every later entry, so one can be shown twice or
-    /// not at all. Use <see cref="ListAsync"/> with <see cref="OutboxQuery.After"/> to read every entry exactly once.
+    /// <para>
+    /// For only the figures, such as a count of parked messages with the oldest, ask for page 1 with a limit of 1. To
+    /// find one record's undelivered message, set <see cref="OutboxQuery.RecordRef"/> and read page 1 of
+    /// <c>Parked</c>, then of <c>Rejected</c>.
+    /// </para>
+    /// <para>
+    /// The page and its figures are two plain reads, and so are two pages. Outside a transaction they can see
+    /// different moments, and a message that is parked, retried or cancelled between two pages moves every later
+    /// entry, so one can be shown twice or not at all.
+    /// </para>
     /// </remarks>
-    /// <exception cref="ArgumentException">
-    /// The status is neither <c>Parked</c> nor <c>Rejected</c>, the limit is outside 1 to 1,000, the page is less than
-    /// 1, or <see cref="OutboxQuery.After"/> is set.
-    /// </exception>
-    Task<OutboxPage> ListPageAsync(OutboxQuery query, int page, CancellationToken cancellationToken);
+    /// <exception cref="ArgumentException">The status is neither <c>Parked</c> nor <c>Rejected</c>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The limit is outside 1 to 1,000, or the page is less than 1.</exception>
+    Task<OutboxPage> ListAsync(OutboxQuery query, int page, CancellationToken cancellationToken);
 
     /// <summary>
     /// Reads one message by its ID, in any status from <see cref="OutboxMessageStatus.Pending"/> to

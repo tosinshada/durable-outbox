@@ -24,8 +24,9 @@ public sealed class OperatorTests(PostgresFixture postgres) : OutboxTestBase(pos
         Assert.True(await RejectAsync(rejected.Id, rejectedToken, "unknown customer"));
 
         var parked = await ListAsync(new OutboxQuery(OutboxMessageStatus.Parked) { Kind = Kind });
-        Assert.Equal(["parked-second", "parked-first"], parked.Select(message => message.RecordRef));
-        Assert.All(parked, message =>
+        Assert.Equal(2, parked.TotalCount);
+        Assert.Equal(["parked-second", "parked-first"], parked.Items.Select(message => message.RecordRef));
+        Assert.All(parked.Items, message =>
         {
             Assert.Equal(OutboxMessageStatus.Parked, message.Status);
             Assert.Equal("down", message.LastError);
@@ -33,43 +34,22 @@ public sealed class OperatorTests(PostgresFixture postgres) : OutboxTestBase(pos
         });
 
         var rejectedList = await ListAsync(new OutboxQuery(OutboxMessageStatus.Rejected));
-        Assert.Equal("rejected", Assert.Single(rejectedList).RecordRef);
+        Assert.Equal("rejected", Assert.Single(rejectedList.Items).RecordRef);
 
         await Assert.ThrowsAsync<ArgumentException>(() => ListAsync(new OutboxQuery(OutboxMessageStatus.Pending)));
     }
 
     [Fact]
-    public async Task Pages_continue_after_the_last_entry_without_skipping_or_repeating()
+    public async Task Pages_by_number_hold_each_entry_once_in_order_with_the_figures_of_everything_the_filters_match()
     {
-        await AddAsync(new OutboxMessage(Kind, "older-1"), new OutboxMessage(Kind, "older-2"));
-        await ParkAllDueAsync(Kind);
+        var everyKindOldest = Time.GetUtcNow();
+        await AddAsync(new OutboxMessage(OtherKind, "other"));
+        await ParkAllDueAsync(OtherKind);
         Time.Advance(TimeSpan.FromSeconds(1));
 
-        // Three finished in the same instant: the ID breaks the tie.
-        await AddAsync(new OutboxMessage(Kind, "same-1"), new OutboxMessage(Kind, "same-2"), new OutboxMessage(Kind, "same-3"));
+        var kindOldest = Time.GetUtcNow();
+        await AddAsync(new OutboxMessage(Kind, "older-1"), new OutboxMessage(Kind, "older-2"));
         await ParkAllDueAsync(Kind);
-
-        var seen = new List<OutboxMessageInfo>();
-        OutboxMessageInfo? after = null;
-        for (var page = 0; page < 3; page++)
-        {
-            var entries = await ListAsync(new OutboxQuery(OutboxMessageStatus.Parked) { Limit = 2, After = after });
-            seen.AddRange(entries);
-            after = entries[^1];
-        }
-
-        Assert.Equal(5, seen.Count);
-        Assert.Equal(5, seen.Select(message => message.Id).Distinct().Count());
-        Assert.Equal(["same-1", "same-2", "same-3"], seen.Take(3).Select(message => message.RecordRef).Order());
-        Assert.Equal(["older-1", "older-2"], seen.Skip(3).Select(message => message.RecordRef).Order());
-    }
-
-    [Fact]
-    public async Task Pages_by_number_hold_each_entry_once_in_the_list_order_with_the_count_the_filters_match()
-    {
-        await AddAsync(new OutboxMessage(Kind, "older-1"), new OutboxMessage(Kind, "older-2"), new OutboxMessage(OtherKind, "other"));
-        await ParkAllDueAsync(Kind);
-        await ParkAllDueAsync(OtherKind);
         Time.Advance(TimeSpan.FromSeconds(1));
 
         // Three finished in the same instant: the ID breaks the tie, on every read.
@@ -80,25 +60,43 @@ public sealed class OperatorTests(PostgresFixture postgres) : OutboxTestBase(pos
         var pages = new List<OutboxPage>();
         for (var number = 1; number <= 4; number++)
         {
-            pages.Add(await AdminAsync(admin => admin.ListPageAsync(query, number, Ct)));
+            pages.Add(await ListAsync(query, number));
         }
 
+        // The figures are of all five, on every page: page 1 holds none of the oldest, and page 4 holds nothing.
         Assert.Equal([2, 2, 1, 0], pages.Select(page => page.Items.Count));
-        Assert.All(pages, page => Assert.Equal((2, 5L), (page.PageSize, page.TotalCount)));
         Assert.Equal([1, 2, 3, 4], pages.Select(page => page.Page));
+        Assert.All(pages, page => Assert.Equal((2, 5L, (DateTimeOffset?)kindOldest), (page.PageSize, page.TotalCount, page.OldestCreatedAt)));
 
-        var listed = await ListAsync(query with { Limit = 1_000 });
-        Assert.Equal(listed.Select(message => message.Id), pages.SelectMany(page => page.Items).Select(message => message.Id));
+        var paged = pages.SelectMany(page => page.Items).ToList();
+        Assert.Equal(5, paged.Select(message => message.Id).Distinct().Count());
+        Assert.Equal(["same-1", "same-2", "same-3"], paged.Take(3).Select(message => message.RecordRef).Order());
+        Assert.Equal(["older-1", "older-2"], paged.Skip(3).Select(message => message.RecordRef).Order());
         Assert.Equal(
-            pages[0].Items.Select(message => message.Id),
-            (await AdminAsync(admin => admin.ListPageAsync(query, 1, Ct))).Items.Select(message => message.Id));
+            (await ListAsync(query with { Limit = 1_000 })).Items.Select(message => message.Id),
+            paged.Select(message => message.Id));
+        Assert.Equal(pages[0].Items.Select(message => message.Id), (await ListAsync(query)).Items.Select(message => message.Id));
 
-        var everyKind = await AdminAsync(admin => admin.ListPageAsync(query with { Kind = null }, 1, Ct));
-        Assert.Equal(6, everyKind.TotalCount);
+        var everyKind = await ListAsync(query with { Kind = null });
+        Assert.Equal((6L, (DateTimeOffset?)everyKindOldest), (everyKind.TotalCount, everyKind.OldestCreatedAt));
 
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => AdminAsync(admin => admin.ListPageAsync(query, 0, Ct)));
-        await Assert.ThrowsAsync<ArgumentException>(
-            () => AdminAsync(admin => admin.ListPageAsync(query with { After = listed[0] }, 1, Ct)));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => ListAsync(query, page: 0));
+    }
+
+    [Fact]
+    public async Task A_record_filter_lists_and_counts_only_that_records_messages()
+    {
+        await AddAsync(new OutboxMessage(Kind, "order-1"), new OutboxMessage(Kind, "order-1"), new OutboxMessage(Kind, "order-2"));
+        await ParkAllDueAsync(Kind);
+
+        var query = new OutboxQuery(OutboxMessageStatus.Parked) { Kind = Kind, RecordRef = "order-1" };
+        var page = await ListAsync(query);
+        Assert.Equal(2, page.TotalCount);
+        Assert.Equal(["order-1", "order-1"], page.Items.Select(message => message.RecordRef));
+
+        // Nothing matches: no entries, a count of 0 and no oldest time.
+        var none = await ListAsync(query with { Status = OutboxMessageStatus.Rejected });
+        Assert.Equal((0, 0L, (DateTimeOffset?)null), (none.Items.Count, none.TotalCount, none.OldestCreatedAt));
     }
 
     [Fact]
@@ -183,7 +181,7 @@ public sealed class OperatorTests(PostgresFixture postgres) : OutboxTestBase(pos
             await FailAsync(message.Id, token, $"failure {attempt}", maxAttempts: 3);
         }
 
-        var listed = Assert.Single(await ListAsync(new OutboxQuery(OutboxMessageStatus.Parked)));
+        var listed = Assert.Single((await ListAsync(new OutboxQuery(OutboxMessageStatus.Parked))).Items);
         Assert.Equal(["failure 1", "failure 2", "failure 3"], listed.Errors.Select(error => error.Error));
 
         var found = await AdminAsync(admin => admin.FindAsync(listed.Id, Ct));
@@ -202,8 +200,8 @@ public sealed class OperatorTests(PostgresFixture postgres) : OutboxTestBase(pos
         }
     }
 
-    private Task<IReadOnlyList<OutboxMessageInfo>> ListAsync(OutboxQuery query) =>
-        AdminAsync(admin => admin.ListAsync(query, Ct));
+    private Task<OutboxPage> ListAsync(OutboxQuery query, int page = 1) =>
+        AdminAsync(admin => admin.ListAsync(query, page, Ct));
 
     private Task<T> AdminAsync<T>(Func<IOutboxAdmin, Task<T>> work) =>
         InScopeAsync(scope => work(scope.GetRequiredService<IOutboxAdmin>()));

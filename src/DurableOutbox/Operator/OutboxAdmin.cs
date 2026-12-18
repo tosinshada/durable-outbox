@@ -10,62 +10,51 @@ internal sealed class OutboxAdmin<TContext>(TContext context, OutboxSqlProvider<
 {
     private const int MaxLimit = 1_000;
 
-    public async Task<IReadOnlyList<OutboxMessageInfo>> ListAsync(OutboxQuery query, CancellationToken cancellationToken)
+    public async Task<OutboxPage> ListAsync(OutboxQuery query, int page, CancellationToken cancellationToken)
     {
-        var status = ListedStatus(query);
+        ArgumentNullException.ThrowIfNull(query);
 
-        if (query.After is { FinishedAt: null })
+        var status = query.Status switch
         {
-            throw new ArgumentException("The entry to continue after has no finish time.", nameof(query));
-        }
+            OutboxMessageStatus.Parked => OutboxStatus.Parked,
+            OutboxMessageStatus.Rejected => OutboxStatus.Rejected,
+            _ => throw new ArgumentException(
+                $"Only Parked and Rejected messages can be listed, not {query.Status}.", nameof(query)),
+        };
 
-        List<NpgsqlParameter> parameters = [Limit(query), .. Kind(query)];
-        if (query.After is { } after)
+        if (query.Limit is < 1 or > MaxLimit)
         {
-            parameters.Add(new NpgsqlParameter("after_finished_at", NpgsqlDbType.TimestampTz) { Value = after.FinishedAt!.Value });
-            parameters.Add(new NpgsqlParameter("after_id", NpgsqlDbType.Uuid) { Value = after.Id });
+            throw new ArgumentOutOfRangeException(
+                nameof(query), query.Limit, $"The limit must be from 1 to {MaxLimit}.");
         }
-
-        var rows = await context.Database
-            .SqlQueryRaw<OutboxListRow>(
-                sql.Get(context).List(status, byKind: query.Kind is not null, afterEntry: query.After is not null),
-                [.. parameters])
-            .ToListAsync(cancellationToken);
-
-        return [.. rows.Select(ToInfo)];
-    }
-
-    public async Task<OutboxPage> ListPageAsync(OutboxQuery query, int page, CancellationToken cancellationToken)
-    {
-        var status = ListedStatus(query);
 
         if (page < 1)
         {
             throw new ArgumentOutOfRangeException(nameof(page), page, "The page number must be 1 or more.");
         }
 
-        if (query.After is not null)
-        {
-            throw new ArgumentException("A page by number cannot also continue after an entry.", nameof(query));
-        }
-
         var statements = sql.Get(context);
-        var byKind = query.Kind is not null;
+        var (byKind, byRecord) = (query.Kind is not null, query.RecordRef is not null);
 
         // The offset is worked out in 64 bits: an int page times a limit of at most 1,000 cannot overflow it, and a
-        // page past the end returns no entries with the true count.
+        // page past the end returns no entries with the true totals.
         var offset = (page - 1L) * query.Limit;
         var rows = await context.Database
             .SqlQueryRaw<OutboxListRow>(
-                statements.Page(status, byKind),
-                [Limit(query), new NpgsqlParameter("offset", NpgsqlDbType.Bigint) { Value = offset }, .. Kind(query)])
+                statements.List(status, byKind, byRecord),
+                [
+                    new NpgsqlParameter("limit", NpgsqlDbType.Integer) { Value = query.Limit },
+                    new NpgsqlParameter("offset", NpgsqlDbType.Bigint) { Value = offset },
+                    .. Filters(query),
+                ])
             .ToListAsync(cancellationToken);
 
-        var counts = await context.Database
-            .SqlQueryRaw<long>(statements.Count(status, byKind), [.. Kind(query)])
-            .ToListAsync(cancellationToken);
+        // An aggregate without GROUP BY returns one row, also when nothing matches.
+        var totals = (await context.Database
+            .SqlQueryRaw<OutboxListTotals>(statements.Totals(status, byKind, byRecord), [.. Filters(query)])
+            .ToListAsync(cancellationToken)).Single();
 
-        return new OutboxPage([.. rows.Select(ToInfo)], page, query.Limit, counts.Single());
+        return new OutboxPage([.. rows.Select(ToInfo)], page, query.Limit, totals.TotalCount, totals.OldestCreatedAt);
     }
 
     public async Task<OutboxMessageInfo?> FindAsync(Guid id, CancellationToken cancellationToken)
@@ -108,32 +97,19 @@ internal sealed class OutboxAdmin<TContext>(TContext context, OutboxSqlProvider<
             entry.GetProperty("error").GetString()!))];
     }
 
-    /// <summary>The list's status as the SQL writes it, after the checks every list applies to its query.</summary>
-    private static string ListedStatus(OutboxQuery query)
+    /// <summary>The parameters of the list's optional filters, for the page and its totals alike.</summary>
+    private static IEnumerable<NpgsqlParameter> Filters(OutboxQuery query)
     {
-        ArgumentNullException.ThrowIfNull(query);
-
-        var status = query.Status switch
+        if (query.Kind is not null)
         {
-            OutboxMessageStatus.Parked => OutboxStatus.Parked,
-            OutboxMessageStatus.Rejected => OutboxStatus.Rejected,
-            _ => throw new ArgumentException(
-                $"Only Parked and Rejected messages can be listed, not {query.Status}.", nameof(query)),
-        };
-
-        if (query.Limit is < 1 or > MaxLimit)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(query), query.Limit, $"The limit must be from 1 to {MaxLimit}.");
+            yield return new NpgsqlParameter("kind", NpgsqlDbType.Text) { Value = query.Kind };
         }
 
-        return status;
+        if (query.RecordRef is not null)
+        {
+            yield return new NpgsqlParameter("record_ref", NpgsqlDbType.Text) { Value = query.RecordRef };
+        }
     }
-
-    private static NpgsqlParameter Limit(OutboxQuery query) => new("limit", NpgsqlDbType.Integer) { Value = query.Limit };
-
-    private static IEnumerable<NpgsqlParameter> Kind(OutboxQuery query) =>
-        query.Kind is null ? [] : [new NpgsqlParameter("kind", NpgsqlDbType.Text) { Value = query.Kind }];
 
     private static NpgsqlParameter Id(Guid id) => new("id", NpgsqlDbType.Uuid) { Value = id };
 

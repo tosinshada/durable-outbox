@@ -12,33 +12,14 @@ internal sealed class OutboxAdmin<TContext>(TContext context, OutboxSqlProvider<
 
     public async Task<IReadOnlyList<OutboxMessageInfo>> ListAsync(OutboxQuery query, CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(query);
-
-        var status = query.Status switch
-        {
-            OutboxMessageStatus.Parked => OutboxStatus.Parked,
-            OutboxMessageStatus.Rejected => OutboxStatus.Rejected,
-            _ => throw new ArgumentException(
-                $"Only Parked and Rejected messages can be listed, not {query.Status}.", nameof(query)),
-        };
-
-        if (query.Limit is < 1 or > MaxLimit)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(query), query.Limit, $"The limit must be from 1 to {MaxLimit}.");
-        }
+        var status = ListedStatus(query);
 
         if (query.After is { FinishedAt: null })
         {
             throw new ArgumentException("The entry to continue after has no finish time.", nameof(query));
         }
 
-        List<NpgsqlParameter> parameters = [new("limit", NpgsqlDbType.Integer) { Value = query.Limit }];
-        if (query.Kind is not null)
-        {
-            parameters.Add(new NpgsqlParameter("kind", NpgsqlDbType.Text) { Value = query.Kind });
-        }
-
+        List<NpgsqlParameter> parameters = [Limit(query), .. Kind(query)];
         if (query.After is { } after)
         {
             parameters.Add(new NpgsqlParameter("after_finished_at", NpgsqlDbType.TimestampTz) { Value = after.FinishedAt!.Value });
@@ -52,6 +33,39 @@ internal sealed class OutboxAdmin<TContext>(TContext context, OutboxSqlProvider<
             .ToListAsync(cancellationToken);
 
         return [.. rows.Select(ToInfo)];
+    }
+
+    public async Task<OutboxPage> ListPageAsync(OutboxQuery query, int page, CancellationToken cancellationToken)
+    {
+        var status = ListedStatus(query);
+
+        if (page < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(page), page, "The page number must be 1 or more.");
+        }
+
+        if (query.After is not null)
+        {
+            throw new ArgumentException("A page by number cannot also continue after an entry.", nameof(query));
+        }
+
+        var statements = sql.Get(context);
+        var byKind = query.Kind is not null;
+
+        // The offset is worked out in 64 bits: an int page times a limit of at most 1,000 cannot overflow it, and a
+        // page past the end returns no entries with the true count.
+        var offset = (page - 1L) * query.Limit;
+        var rows = await context.Database
+            .SqlQueryRaw<OutboxListRow>(
+                statements.Page(status, byKind),
+                [Limit(query), new NpgsqlParameter("offset", NpgsqlDbType.Bigint) { Value = offset }, .. Kind(query)])
+            .ToListAsync(cancellationToken);
+
+        var counts = await context.Database
+            .SqlQueryRaw<long>(statements.Count(status, byKind), [.. Kind(query)])
+            .ToListAsync(cancellationToken);
+
+        return new OutboxPage([.. rows.Select(ToInfo)], page, query.Limit, counts.Single());
     }
 
     public async Task<OutboxMessageInfo?> FindAsync(Guid id, CancellationToken cancellationToken)
@@ -93,6 +107,33 @@ internal sealed class OutboxAdmin<TContext>(TContext context, OutboxSqlProvider<
             entry.GetProperty("at").GetDateTimeOffset(),
             entry.GetProperty("error").GetString()!))];
     }
+
+    /// <summary>The list's status as the SQL writes it, after the checks every list applies to its query.</summary>
+    private static string ListedStatus(OutboxQuery query)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+
+        var status = query.Status switch
+        {
+            OutboxMessageStatus.Parked => OutboxStatus.Parked,
+            OutboxMessageStatus.Rejected => OutboxStatus.Rejected,
+            _ => throw new ArgumentException(
+                $"Only Parked and Rejected messages can be listed, not {query.Status}.", nameof(query)),
+        };
+
+        if (query.Limit is < 1 or > MaxLimit)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(query), query.Limit, $"The limit must be from 1 to {MaxLimit}.");
+        }
+
+        return status;
+    }
+
+    private static NpgsqlParameter Limit(OutboxQuery query) => new("limit", NpgsqlDbType.Integer) { Value = query.Limit };
+
+    private static IEnumerable<NpgsqlParameter> Kind(OutboxQuery query) =>
+        query.Kind is null ? [] : [new NpgsqlParameter("kind", NpgsqlDbType.Text) { Value = query.Kind }];
 
     private static NpgsqlParameter Id(Guid id) => new("id", NpgsqlDbType.Uuid) { Value = id };
 

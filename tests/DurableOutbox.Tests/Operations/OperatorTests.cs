@@ -65,6 +65,43 @@ public sealed class OperatorTests(PostgresFixture postgres) : OutboxTestBase(pos
     }
 
     [Fact]
+    public async Task Pages_by_number_hold_each_entry_once_in_the_list_order_with_the_count_the_filters_match()
+    {
+        await AddAsync(new OutboxMessage(Kind, "older-1"), new OutboxMessage(Kind, "older-2"), new OutboxMessage(OtherKind, "other"));
+        await ParkAllDueAsync(Kind);
+        await ParkAllDueAsync(OtherKind);
+        Time.Advance(TimeSpan.FromSeconds(1));
+
+        // Three finished in the same instant: the ID breaks the tie, on every read.
+        await AddAsync(new OutboxMessage(Kind, "same-1"), new OutboxMessage(Kind, "same-2"), new OutboxMessage(Kind, "same-3"));
+        await ParkAllDueAsync(Kind);
+
+        var query = new OutboxQuery(OutboxMessageStatus.Parked) { Kind = Kind, Limit = 2 };
+        var pages = new List<OutboxPage>();
+        for (var number = 1; number <= 4; number++)
+        {
+            pages.Add(await AdminAsync(admin => admin.ListPageAsync(query, number, Ct)));
+        }
+
+        Assert.Equal([2, 2, 1, 0], pages.Select(page => page.Items.Count));
+        Assert.All(pages, page => Assert.Equal((2, 5L), (page.PageSize, page.TotalCount)));
+        Assert.Equal([1, 2, 3, 4], pages.Select(page => page.Page));
+
+        var listed = await ListAsync(query with { Limit = 1_000 });
+        Assert.Equal(listed.Select(message => message.Id), pages.SelectMany(page => page.Items).Select(message => message.Id));
+        Assert.Equal(
+            pages[0].Items.Select(message => message.Id),
+            (await AdminAsync(admin => admin.ListPageAsync(query, 1, Ct))).Items.Select(message => message.Id));
+
+        var everyKind = await AdminAsync(admin => admin.ListPageAsync(query with { Kind = null }, 1, Ct));
+        Assert.Equal(6, everyKind.TotalCount);
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => AdminAsync(admin => admin.ListPageAsync(query, 0, Ct)));
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => AdminAsync(admin => admin.ListPageAsync(query with { After = listed[0] }, 1, Ct)));
+    }
+
+    [Fact]
     public async Task Retry_and_cancel_apply_only_to_the_statuses_they_are_for()
     {
         await AddAsync(new OutboxMessage(Kind, "waiting"));

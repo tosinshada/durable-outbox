@@ -268,6 +268,16 @@ await admin.CancelAsync(parked[1].Id, cancellationToken);   // never attempted a
 
 `ListAsync` returns parked or rejected messages, most recently finished first, with up to the last 20 errors each. Pass the last entry of a page as `After` to get the next page.
 
+If your own admin API pages by number and shows a total, use `ListPageAsync` (since 1.4.0). It takes the same query, with `Limit` as the page size, and a page number from 1:
+
+```csharp
+var page = await admin.ListPageAsync(
+    new OutboxQuery(OutboxMessageStatus.Parked) { Kind = "receipt.send", Limit = 50 }, page: 2, cancellationToken);
+// page.Items: up to 50 entries, in the same order as ListAsync; page.TotalCount: every parked receipt.send message
+```
+
+A page past the end is empty with the true `TotalCount`. A page number below 1, or an `After`, throws. Pages are separate reads, so a message parked or retried while someone moves between pages can shift an entry onto the next page or off it. Use `ListAsync` with `After` when every entry must be read exactly once.
+
 `RetryAsync` and `CancelAsync` return `false` both when there is no such message and when the message is in a status they do not apply to. `FindAsync` (since 1.3.0) reads one message by its ID, in any status, with the same fields and errors as a list entry, or returns `null` when no message has that ID. Use it to tell the two cases apart, for example to answer `404` or `409` from your own admin API:
 
 ```csharp

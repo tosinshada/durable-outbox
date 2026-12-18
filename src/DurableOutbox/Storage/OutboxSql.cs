@@ -228,6 +228,27 @@ internal sealed class OutboxSql
          LIMIT @limit
         """;
 
+    /// <summary>
+    /// One page of the operator list by number: the same filters and order as <see cref="List"/>, skipping
+    /// <c>@offset</c> entries. The order ends in the ID, so entries finished in the same instant keep their places.
+    /// </summary>
+    public string Page(string status, bool byKind) => $"""
+        SELECT {InfoColumns}
+          FROM {Table}
+         WHERE status = '{status}'
+               {(byKind ? "AND kind = @kind" : "")}
+         ORDER BY finished_at DESC, id DESC
+         LIMIT @limit OFFSET @offset
+        """;
+
+    /// <summary>The number of entries the operator list holds under the same filters as <see cref="Page"/>.</summary>
+    public string Count(string status, bool byKind) => $"""
+        SELECT count(*) AS "Value"
+          FROM {Table}
+         WHERE status = '{status}'
+               {(byKind ? "AND kind = @kind" : "")}
+        """;
+
     /// <summary>The operator read of one message by primary key, in any status, with the list's columns.</summary>
     public string Find { get; }
 

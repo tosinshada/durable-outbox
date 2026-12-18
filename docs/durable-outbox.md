@@ -2,7 +2,7 @@
 
 | | |
 | :--- | :--- |
-| Status | Part 1 (feature proposal, sections 1 to 8) and Part 2 (technical design, section 9) are agreed. Version 1 is built and tested against PostgreSQL 17: the table, the writer, the claim, the fenced outcomes, the handlers, the workers, the operator API, telemetry, the health check, the start-up check and the test kit. Version 1.0.0 of `DurableOutbox` and of the test kit, `DurableOutbox.Testing`, is published on nuget.org; packs up to 1.2.0 were checked against it for breaking changes, and from 1.3.0 nothing checks them automatically (section 9.14, decision 22). Version 1.1.0 adds the give-up hook (9.5), built and tested the same way; `DurableOutbox` 1.1.0 is published, and the kit's 1.1.0 is packed from the same source and waits to be published (section 6, decision 12). Version 1.2.0 makes the library work under an EF Core naming convention (9.3) and makes `RunUntilIdleAsync` stop on a failed claim and handle messages that one kind adds for another (9.12); it is built and tested, and not yet published. Version 1.3.0 adds `IOutboxAdmin.FindAsync`, a read of one message by its ID in any status (9.10, section 9.14 decision 21); it is built and tested, and not yet published. Section 9.15 has the detail. |
+| Status | Part 1 (feature proposal, sections 1 to 8) and Part 2 (technical design, section 9) are agreed. Version 1 is built and tested against PostgreSQL 17: the table, the writer, the claim, the fenced outcomes, the handlers, the workers, the operator API, telemetry, the health check, the start-up check and the test kit. Version 1.0.0 of `DurableOutbox` and of the test kit, `DurableOutbox.Testing`, is published on nuget.org; packs up to 1.2.0 were checked against it for breaking changes, and from 1.3.0 nothing checks them automatically (section 9.14, decision 22). Version 1.1.0 adds the give-up hook (9.5), built and tested the same way; `DurableOutbox` 1.1.0 is published, and the kit's 1.1.0 is packed from the same source and waits to be published (section 6, decision 12). Version 1.2.0 makes the library work under an EF Core naming convention (9.3) and makes `RunUntilIdleAsync` stop on a failed claim and handle messages that one kind adds for another (9.12); it is built and tested, and not yet published. Version 1.3.0 adds `IOutboxAdmin.FindAsync`, a read of one message by its ID in any status (9.10, section 9.14 decision 21); it is built and tested, and not yet published. Version 1.4.0 adds `IOutboxAdmin.ListPageAsync`, the operator list by page number with the count the same filters match (9.10, section 9.14 decision 23); it is built, tested and packed locally, and not yet published. Section 9.15 has the detail. |
 | Date | 2026-11-28 |
 | Next step | None set. Later work (section 5.5) goes through OpenSpec and is released by the steps in `docs/releasing.md`. |
 
@@ -501,6 +501,7 @@ All times come from `TimeProvider`. A lease must be much longer than the clock d
 public interface IOutboxAdmin
 {
     Task<IReadOnlyList<OutboxMessageInfo>> ListAsync(OutboxQuery query, CancellationToken cancellationToken);
+    Task<OutboxPage> ListPageAsync(OutboxQuery query, int page, CancellationToken cancellationToken);   // by page number, with a total (since 1.4.0)
     Task<OutboxMessageInfo?> FindAsync(Guid id, CancellationToken cancellationToken);       // any status; null when no message has the ID (since 1.3.0)
     Task<bool> RetryAsync(Guid id, CancellationToken cancellationToken);   // Parked or Rejected → Pending, attempts reset, errors kept
     Task<bool> CancelAsync(Guid id, CancellationToken cancellationToken);  // Pending or Parked → Cancelled
@@ -511,9 +512,12 @@ public enum OutboxMessageStatus { Pending, Completed, Rejected, Parked, Expired,
 public sealed record OutboxQuery(OutboxMessageStatus Status)   // Parked or Rejected
 {
     public string? Kind { get; init; }
-    public int Limit { get; init; } = 50;                      // 1 to 1,000
-    public OutboxMessageInfo? After { get; init; }             // the last entry of the previous page
+    public int Limit { get; init; } = 50;                      // 1 to 1,000; the page size
+    public OutboxMessageInfo? After { get; init; }             // the last entry of the previous page; ListAsync only
 }
+
+public sealed record OutboxPage(
+    IReadOnlyList<OutboxMessageInfo> Items, int Page, int PageSize, long TotalCount);   // since 1.4.0
 
 public sealed record OutboxMessageInfo(
     Guid Id, string Kind, string RecordRef, string? UniqueKey, int Priority,
@@ -539,6 +543,25 @@ SELECT id, kind, record_ref, unique_key, priority, status, attempts,
 ```
 
 With a kind, the operator index is read in order. Without one, every parked (or rejected) entry is read and sorted, which is cheap while that set is small.
+
+`ListPageAsync` returns the same list by page number instead (since 1.4.0), for a service whose own API pages by number and shows a total. It takes the same `OutboxQuery`, with `Limit` as the page size, and a page number from 1. It returns that page's entries in the list's order, `finished_at DESC, id DESC`, which ends in the primary key so entries finished in the same instant keep their places on every read, and `TotalCount`, the number of messages the same status and kind match, not only those on the page. A page past the end has no entries and the true count. A page number below 1 throws `ArgumentOutOfRangeException`; an `After` throws `ArgumentException`, because the two ways of paging do not combine; the status and the limit are checked as for `ListAsync`. The offset is worked out in 64 bits, so no page number overflows it. It is two statements, with the status written into the text as before:
+
+```sql
+SELECT id, kind, record_ref, unique_key, priority, status, attempts,
+       created_at, deadline_at, finished_at, last_error, errors
+  FROM app.outbox_messages
+ WHERE status = 'Parked'                                   -- or 'Rejected'
+   [AND kind = @kind]
+ ORDER BY finished_at DESC, id DESC
+ LIMIT @limit OFFSET @offset;
+
+SELECT count(*)
+  FROM app.outbox_messages
+ WHERE status = 'Parked'
+   [AND kind = @kind];
+```
+
+Both are served by the operator index as the list is. The two reads, and two pages, are separate statements: outside a transaction they can see different moments, and a message that is parked, retried or cancelled between two pages moves the entries after it, so one can be shown twice or not at all. That is accepted for a screen a person reads. `ListAsync` with `After` remains the way to read every entry exactly once, and is unchanged.
 
 `FindAsync` reads one message by its ID, in any status from `Pending` to `Cancelled`, and returns null when no message has that ID (since 1.3.0). It selects the same columns as the list and fills `OutboxMessageInfo` the same way, error history included. It is served by the primary key, takes no lock, opens no transaction and changes nothing; inside a transaction the service has open on the same `DbContext`, it reads what that transaction sees:
 
@@ -704,6 +727,7 @@ It runs the handlers registered for `TContext`, with their options, until no mes
 | 20 | In `RunUntilIdleAsync` a failed claim ends the run with its error, and the loops are run again until nothing is due. | A test's clock may never move, so the worker's wait before the next claim would hang the test and hide the error. Kinds stop one by one, so work one kind adds for another is only found by another pass. |
 | 21 | `FindAsync` is added to `IOutboxAdmin` in a minor version (1.3.0). Retry and cancel keep their boolean results. | The library registers and implements `IOutboxAdmin`; services resolve it and are not meant to implement it, so the new member breaks no intended use. A read by ID lets a service tell "no such message" from "wrong status" without changing the result of an existing call. A service that wrote its own implementation, such as a hand-written fake, has to add the member. |
 | 22 | Package validation is off from 1.3.0: `dotnet pack` no longer compares a release's public API with an earlier one on nuget.org, and there is no suppression file. | The owner's choice. Breaking changes are found by comparing the public API with the last release and with section 9 before each release (`docs/releasing.md`). |
+| 23 | `ListPageAsync` is added to `IOutboxAdmin` in a minor version (1.4.0), beside `ListAsync`, which keeps its cursor. It takes the same `OutboxQuery`, uses `Limit` as the page size and refuses `After`, and returns the count as a `long`. | A service's admin API that pages by number and shows a total (Gti Switch, for the GTI portal) could not build either from the cursor list without reading every entry. Keeping `ListAsync` leaves its other users, such as a service on 1.2.0, unchanged, and it is still the only way to read every entry exactly once while the list changes. Reusing the query keeps one set of filters for both lists, so the count is always of what the list shows. The member is new on an interface only the library implements, so it is minor for the reason in decision 21. |
 
 ### 9.15 What is verified
 
@@ -747,6 +771,11 @@ Built and tested against PostgreSQL 17 (change `add-operator-find`, version 1.3.
 
 - `FindAsync` (9.10): one message in each of the six statuses is returned with its status, an unknown ID returns null, and a parked message with three errors is returned equal to its entry in the list. With the read limited to `Parked` and `Rejected`, the first test fails.
 - `dotnet pack` produces both 1.3.0 packages, with no package validation (9.14, decision 22). The kit's 1.3.0 package depends on `DurableOutbox` `[1.3.0]`.
+
+Built and tested against PostgreSQL 17 (version 1.4.0):
+
+- `ListPageAsync` (9.10): five parked messages of one kind, three finished in the same instant, beside one of another kind, read two to a page, give pages of 2, 2, 1 and 0 entries, each with a total of 5, and together the same entries in the same order as `ListAsync`; page 1 read twice is the same; without the kind the total is 6; page 0 and an `After` are refused.
+- `dotnet pack` produces both 1.4.0 packages into `artifacts/`. The kit's 1.4.0 package depends on `DurableOutbox` `[1.4.0]`.
 
 Not yet verified: nothing has been run on PostgreSQL 14 to 16, and the GitHub Actions workflows have not run, because the repository has not been pushed. Their steps were run locally.
 
